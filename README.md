@@ -34,4 +34,6 @@ The checks are the CMS's own, [scripts/lib/prerequisites.mjs](https://github.com
 
 To take in CMS updates later: `npm run cms:update`, then `npm run ci`.
 
-Copyright © 2026 Trinity G.K. All rights reserved.
+## License
+
+create-cms is released under the [MIT License](LICENSE). Copyright © 2026 Trinity G.K.
