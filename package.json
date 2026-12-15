@@ -7,8 +7,7 @@
         "create-cms": "index.mjs"
     },
     "files": [
-        "index.mjs",
-        "lib/prerequisites.mjs"
+        "index.mjs"
     ],
     "scripts": {
         "test": "node --test"
