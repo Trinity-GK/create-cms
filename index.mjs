@@ -4,22 +4,25 @@
 //   npx github:Trinity-GK/create-cms my-site
 //   npx github:Trinity-GK/create-cms my-site --preset blog --modules forms,mcp --repo Trinity-GK/my-site
 //
-// It clones the CMS into a new folder, keeps the CMS as the `upstream` remote (fetch only, so a
+// It checks the tools a site needs first (lib/prerequisites.mjs) and offers to fix what's missing,
+// then clones the CMS into a new folder, keeps the CMS as the `upstream` remote (fetch only, so a
 // site's changes never go back by mistake), asks for a preset and the modules, makes the site's own
 // private GitHub repository, installs the packages and runs the CMS's `npm run setup` (.env,
-// modules, migrations).
+// modules, build, migrations). Run it again after a failure and it picks up where it stopped.
 //
 // Options (each is asked for when left out):
-//   --preset <name>       minimal, blog, site or everything
+//   --preset <name>       minimal, blog, site, headless or everything
 //   --modules <a,b>       exactly these modules (and what they require)
 //   --repo <owner/name>   the site's GitHub repository; --no-github for none
 //   --ref <branch|tag>    the CMS version to start from (default: main)
+//   --yes                 ask nothing: take the defaults, and stop with a list of what's missing
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as p from '@clack/prompts';
+import { detectSystem, ensurePrerequisites } from './lib/prerequisites.mjs';
 
 const CMS = 'https://github.com/Trinity-GK/crustalis.git';
 
@@ -34,27 +37,23 @@ const positional = args.filter((arg, index) => !arg.startsWith('--') && !valued.
 
 if (flag('help') || flag('h')) {
     console.log(
-        'Usage: npx github:Trinity-GK/create-cms <folder> [--preset <name>] [--modules <a,b>] [--repo <owner/name>] [--no-github] [--ref <version>]',
+        'Usage: npx github:Trinity-GK/create-cms <folder> [--preset <name>] [--modules <a,b>] [--repo <owner/name>] [--no-github] [--ref <version>] [--yes]',
     );
     process.exit(0);
 }
 
 // Every question is asked here, in this process; the CMS's setup gets the answers as options. On
 // Windows a child process started after this one has read the keyboard gets no key presses.
-const interactive = Boolean(process.stdin.isTTY);
+const interactive = Boolean(process.stdin.isTTY) && !flag('yes') && !process.env.CI;
 
 p.intro(' Create a site from the CMS ');
-
-for (const tool of ['git', 'node', 'npm', 'cargo']) {
-    if (spawnSync(`${tool} --version`, { shell: true, stdio: 'ignore' }).status !== 0) {
-        stop(`${tool} isn't installed or isn't on PATH. See the CMS's docs/getting-started.md.`);
-    }
-}
 
 let preset = option('preset');
 if (preset !== undefined && !/^[a-z-]+$/.test(preset)) stop(`"${preset}" isn't a preset name.`);
 let modules = option('modules');
 if (modules !== undefined && !/^[a-z0-9_,]*$/.test(modules)) stop(`"${modules}" isn't a list of module names.`);
+let repo = option('repo');
+if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo)) stop(`"${repo}" isn't owner/name.`);
 
 const name =
     positional[0] ??
@@ -64,25 +63,78 @@ const name =
                   message: 'Where should the new site go?',
                   placeholder: 'my-site',
                   defaultValue: 'my-site',
-                  validate: (value) => (value && existsSync(resolve(value)) ? `${value} already exists.` : undefined),
+                  validate: (value) => folderProblem(resolve(value || 'my-site')),
               }),
           )
         : stop('Give the folder for the new site: npx github:Trinity-GK/create-cms my-site'));
 const dir = resolve(name);
-if (existsSync(dir)) stop(`${dir} already exists.`);
+const problem = folderProblem(dir);
+if (problem) stop(problem);
+const rerun = `npx github:Trinity-GK/create-cms ${name}`;
+const resuming = existsSync(join(dir, '.git'));
+if (resuming) p.log.info(`${name} was started before: picking up where it stopped.`);
+
+const system = detectSystem();
+const pathAdded = await ensurePrerequisites({
+    prompts: p,
+    interactive,
+    rerun,
+    need: ['git', 'node', 'rust'],
+    system,
+});
+
+// The site's own repository, if it doesn't have one yet: asked before the clone, which takes a while.
+const origin = remotes(dir).origin;
+const hasRepo = origin !== undefined && origin !== CMS;
+if (hasRepo || flag('no-github')) {
+    repo = undefined;
+} else if (repo === undefined && interactive) {
+    repo = answer(await p.confirm({ message: 'Make a private GitHub repository for the site?' })) ? '' : undefined;
+}
+if (repo !== undefined) {
+    const ready = await ensurePrerequisites({
+        prompts: p,
+        interactive,
+        rerun,
+        skip: 'Go on without a GitHub repository',
+        need: ['gh'],
+        system,
+    });
+    if (ready === null) repo = undefined;
+    else pathAdded.push(...ready);
+}
+if (repo === '') {
+    const owner = spawnSync('gh api user -q .login', { shell: true, encoding: 'utf8' }).stdout?.trim();
+    repo = answer(
+        await p.text({
+            message: 'Its name, as owner/name',
+            initialValue: owner ? `${owner}/${basename(dir)}` : '',
+            validate: (value) => (/^[\w.-]+\/[\w.-]+$/.test(value ?? '') ? undefined : 'Use owner/name.'),
+        }),
+    );
+}
 
 const ref = option('ref');
-await work('Cloning the CMS', `Cloned the CMS into ${name}`, async () => {
-    await exec('git', ['clone', ...(ref ? ['--branch', ref] : []), CMS, dir]);
-    await exec('git', ['remote', 'rename', 'origin', 'upstream'], dir);
-    await exec('git', ['remote', 'set-url', '--push', 'upstream', 'DISABLED'], dir);
-    if (ref && ref !== 'main') await exec('git', ['switch', '-c', 'main'], dir);
-});
+if (!resuming) {
+    await work('Cloning the CMS', `Cloned the CMS into ${name}`, () =>
+        exec('git', ['clone', ...(ref ? ['--branch', ref] : []), CMS, dir]),
+    );
+}
+if (remotes(dir).upstream === undefined) {
+    await work('Keeping the CMS as the upstream remote', 'The CMS is the upstream remote (fetch only)', async () => {
+        await exec('git', ['remote', 'rename', 'origin', 'upstream'], dir);
+        await exec('git', ['remote', 'set-url', '--push', 'upstream', 'DISABLED'], dir);
+        if (ref && ref !== 'main') await exec('git', ['switch', '-c', 'main'], dir);
+    });
+}
 
 // The presets and modules come from the CMS just cloned, so they match its version.
 const lib = (file) => import(pathToFileURL(join(dir, 'scripts', 'lib', file)).href);
 const { PRESETS } = await lib('presets.mjs');
 const { available, manifest } = await lib('modules.mjs');
+if (preset !== undefined && !PRESETS[preset]) {
+    stop(`There's no preset "${preset}". Choose one of: ${Object.keys(PRESETS).join(', ')}.`);
+}
 
 if (modules === undefined && interactive) {
     preset ??= answer(
@@ -96,7 +148,6 @@ if (modules === undefined && interactive) {
             })),
         }),
     );
-    if (!PRESETS[preset]) stop(`There's no preset "${preset}". Choose one of: ${Object.keys(PRESETS).join(', ')}.`);
     const all = available(dir);
     modules = answer(
         await p.multiselect({
@@ -115,47 +166,66 @@ if (modules === undefined && interactive) {
     ).join(',');
 }
 
-let repo = option('repo');
-if (repo === undefined && !flag('no-github') && interactive) {
-    const make = answer(await p.confirm({ message: 'Make a private GitHub repository for the site?' }));
-    if (make) {
-        const owner = spawnSync('gh api user -q .login', { shell: true, encoding: 'utf8' }).stdout?.trim();
-        repo = answer(
-            await p.text({
-                message: 'Its name, as owner/name',
-                initialValue: owner ? `${owner}/${basename(dir)}` : '',
-                validate: (value) => (/^[\w.-]+\/[\w.-]+$/.test(value ?? '') ? undefined : 'Use owner/name.'),
-            }),
-        );
-    }
-}
-if (repo && !/^[\w.-]+\/[\w.-]+$/.test(repo)) stop(`"${repo}" isn't owner/name.`);
-if (repo && spawnSync('gh auth status', { shell: true, stdio: 'ignore' }).status !== 0) {
-    stop('Making the GitHub repository needs the GitHub CLI, signed in: gh auth login (or use --no-github).');
-}
-
 if (repo) {
     await work(`Making ${repo} on GitHub`, `Made https://github.com/${repo}`, () =>
         exec('gh', ['repo', 'create', repo, '--private', '--source', '.', '--remote', 'origin', '--push'], dir),
     );
+} else if (hasRepo) {
+    // A run that stopped after making the repository may not have pushed to it.
+    const spin = p.spinner();
+    spin.start(`Pushing to ${origin}`);
+    try {
+        await exec('git', ['push', '--quiet', '-u', 'origin', 'HEAD'], dir);
+        spin.stop(`Pushed to ${origin}`);
+    } catch {
+        spin.stop(`Couldn't push to ${origin}; push later with git push -u origin main`);
+    }
 }
 
 await work('Installing packages', 'Installed packages', () => exec('npm', ['install', '--no-audit', '--no-fund'], dir));
 
-const choices = [...(preset ? ['--preset', preset] : []), ...(modules !== undefined ? ['--modules', modules] : [])];
-await work(
-    'Setting up the site: building the CMS takes a few minutes the first time',
-    'Set up the site: .env, modules and database',
-    () => exec('npm', ['run', 'setup', ...(choices.length ? ['--', ...choices] : [])], dir),
+// In this terminal rather than behind a spinner, so cargo's progress shows during the long first build.
+p.log.step('Setting up the site with npm run setup. The first build takes several minutes; its progress shows below.');
+const setupArgs = ['run', 'setup', '--', '--yes', ...(preset ? ['--preset', preset] : [])];
+if (modules !== undefined) setupArgs.push('--modules', modules);
+const setup =
+    process.platform === 'win32'
+        ? spawnSync(['npm', ...setupArgs].join(' '), { cwd: dir, stdio: 'inherit', shell: true })
+        : spawnSync('npm', setupArgs, { cwd: dir, stdio: 'inherit' });
+if (setup.status !== 0) {
+    stop(
+        `Setup stopped. Fix what's above, then run ${rerun} again (or cd ${name} && npm run setup): it picks up where it stopped.`,
+    );
+}
+
+const newTerminal = pathAdded.length ? 'Open a new terminal (for the PATH), then ' : '';
+p.outro(
+    `Done. ${newTerminal}cd ${name}, and run cargo run -- user:create-admin and npm run dev. CMS updates: npm run cms:update.`,
 );
 
-p.note(
-    [`cd ${name}`, 'cargo run -- user:create-admin', 'npm run dev'].join('\n'),
-    'Next: your first admin, then the dev servers',
-);
-p.outro(
-    `Site on http://127.0.0.1:8000, admin on http://localhost:8001/admin. CMS updates: git fetch upstream && git merge upstream/main.`,
-);
+/** Why the folder can't hold the new site, or nothing when it can: new, empty, or started before. */
+function folderProblem(folder) {
+    if (!existsSync(folder) || readdirSync(folder).length === 0) return undefined;
+    const { upstream, origin } = remotes(folder);
+    if (upstream === CMS || origin === CMS) return undefined;
+    return `${folder} already exists and isn't a site started from the CMS. Choose another folder.`;
+}
+
+/** The folder's git remotes and their addresses, read from .git/config without git. */
+function remotes(folder) {
+    let config;
+    try {
+        config = readFileSync(join(folder, '.git', 'config'), 'utf8');
+    } catch {
+        return {};
+    }
+    return Object.fromEntries(
+        [...config.matchAll(/^\[remote "([^"]+)"\]\s*$([^[]*)/gm)].map(([, remote, body]) => [
+            remote,
+            /^\s*url\s*=\s*(.+?)\s*$/m.exec(body)?.[1],
+        ]),
+    );
+}
 
 /** The prompt's answer, or a clean exit when it was cancelled with Ctrl-C. */
 function answer(value) {
@@ -176,7 +246,7 @@ async function work(doing, done, task) {
     } catch (error) {
         spin.error(`${doing}: failed`);
         if (error.output) p.log.message(error.output.trim().split('\n').slice(-40).join('\n'));
-        stop(error.message);
+        stop(`${error.message} Fix what's above, then run ${rerun} again: it picks up where it stopped.`);
     }
 }
 
@@ -192,7 +262,11 @@ function exec(command, commandArgs, cwd = process.cwd()) {
         let output = '';
         child.stdout?.on('data', (chunk) => (output += chunk));
         child.stderr?.on('data', (chunk) => (output += chunk));
-        child.on('error', (error) => failed(Object.assign(error, { output })));
+        child.on('error', (error) => {
+            const missing =
+                error.code === 'ENOENT' ? `${command} isn't installed or isn't on the PATH.` : error.message;
+            failed(Object.assign(new Error(missing), { output }));
+        });
         child.on('close', (code) =>
             code === 0
                 ? done(output)
