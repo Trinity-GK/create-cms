@@ -4,8 +4,9 @@
 //   npx github:Trinity-GK/create-cms my-site
 //   npx github:Trinity-GK/create-cms my-site --preset blog --modules forms,mcp --repo Trinity-GK/my-site
 //
-// It checks the tools a site needs first (lib/prerequisites.mjs) and offers to fix what's missing,
-// then clones the CMS into a new folder, keeps the CMS as the `upstream` remote (fetch only, so a
+// It checks the tools a site needs first, with the CMS's own checks (its scripts/lib/prerequisites.mjs,
+// downloaded at the version being installed), and offers to fix what's missing. Then it clones the
+// newest CMS release into a new folder, keeps the CMS as the `upstream` remote (fetch only, so a
 // site's changes never go back by mistake), asks for a preset and the modules, makes the site's own
 // private GitHub repository, installs the packages and runs the CMS's `npm run setup` (.env,
 // modules, build, migrations). Run it again after a failure and it picks up where it stopped.
@@ -14,7 +15,7 @@
 //   --preset <name>       minimal, blog, site, headless or everything
 //   --modules <a,b>       exactly these modules (and what they require)
 //   --repo <owner/name>   the site's GitHub repository; --no-github for none
-//   --ref <branch|tag>    the CMS version to start from (default: main)
+//   --ref <tag|branch>    the CMS version to start from (default: the newest release)
 //   --yes                 ask nothing: take the defaults, and stop with a list of what's missing
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -22,9 +23,11 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as p from '@clack/prompts';
-import { detectSystem, ensurePrerequisites } from './lib/prerequisites.mjs';
 
-const CMS = 'https://github.com/Trinity-GK/crustalis.git';
+const CMS_REPO = 'Trinity-GK/crustalis';
+const CMS = `https://github.com/${CMS_REPO}.git`;
+// The first release whose scripts/lib/prerequisites.mjs create-cms can run.
+const OLDEST = 'v2.3.0';
 
 const args = process.argv.slice(2);
 const option = (name) => {
@@ -54,6 +57,8 @@ let modules = option('modules');
 if (modules !== undefined && !/^[a-z0-9_,]*$/.test(modules)) stop(`"${modules}" isn't a list of module names.`);
 let repo = option('repo');
 if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo)) stop(`"${repo}" isn't owner/name.`);
+let ref = option('ref');
+if (ref !== undefined && !/^[\w][\w./-]*$/.test(ref)) stop(`"${ref}" isn't a version, tag or branch.`);
 
 const name =
     positional[0] ??
@@ -74,6 +79,12 @@ const rerun = `npx github:Trinity-GK/create-cms ${name}`;
 const resuming = existsSync(join(dir, '.git'));
 if (resuming) p.log.info(`${name} was started before: picking up where it stopped.`);
 
+// A new site starts from the newest release, not from main, which holds the work in progress.
+if (!resuming && ref === undefined) {
+    ref = await newestRelease();
+    p.log.info(`Starting from the CMS ${ref}, its newest release. Choose another with --ref.`);
+}
+const { detectSystem, ensurePrerequisites } = await cmsPrerequisites();
 const system = detectSystem();
 const pathAdded = await ensurePrerequisites({
     prompts: p,
@@ -114,7 +125,6 @@ if (repo === '') {
     );
 }
 
-const ref = option('ref');
 if (!resuming) {
     await work('Cloning the CMS', `Cloned the CMS into ${name}`, () =>
         exec('git', ['clone', ...(ref ? ['--branch', ref] : []), CMS, dir]),
@@ -124,7 +134,10 @@ if (remotes(dir).upstream === undefined) {
     await work('Keeping the CMS as the upstream remote', 'The CMS is the upstream remote (fetch only)', async () => {
         await exec('git', ['remote', 'rename', 'origin', 'upstream'], dir);
         await exec('git', ['remote', 'set-url', '--push', 'upstream', 'DISABLED'], dir);
-        if (ref && ref !== 'main') await exec('git', ['switch', '-c', 'main'], dir);
+        // A release is a tag, so the clone has no branch: the site's own work goes on its main.
+        if ((await exec('git', ['branch', '--show-current'], dir)).trim() !== 'main') {
+            await exec('git', ['switch', '-c', 'main'], dir);
+        }
     });
 }
 
@@ -202,6 +215,45 @@ const newTerminal = pathAdded.length ? 'Open a new terminal (for the PATH), then
 p.outro(
     `Done. ${newTerminal}cd ${name}, and run cargo run -- user:create-admin and npm run dev. CMS updates: npm run cms:update.`,
 );
+
+/** The newest CMS release's tag, from GitHub; stops when it can't be found. */
+async function newestRelease() {
+    try {
+        const response = await fetch(`https://api.github.com/repos/${CMS_REPO}/releases/latest`, {
+            headers: { accept: 'application/vnd.github+json' },
+        });
+        if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+        return (await response.json()).tag_name;
+    } catch (error) {
+        stop(
+            `Couldn't find the newest CMS release (${error.cause?.message ?? error.message}). Check the connection, or name a version with --ref.`,
+        );
+    }
+}
+
+/**
+ * The CMS's own prerequisite checks, for the version the site starts from: from the folder when a
+ * stopped run already cloned it, otherwise downloaded at `ref`. They import only Node's own modules,
+ * so they run before anything is cloned or installed.
+ */
+async function cmsPrerequisites() {
+    const cloned = join(dir, 'scripts', 'lib', 'prerequisites.mjs');
+    if (existsSync(cloned)) return import(pathToFileURL(cloned).href);
+    ref ??= await newestRelease();
+    const url = `https://raw.githubusercontent.com/${CMS_REPO}/${ref}/scripts/lib/prerequisites.mjs`;
+    let response;
+    try {
+        response = await fetch(url);
+    } catch (error) {
+        stop(`Couldn't download the CMS's checks (${error.cause?.message ?? error.message}). Check the connection.`);
+    }
+    if (response.status === 404) {
+        stop(`The CMS has no version "${ref}" that create-cms can start from. Choose ${OLDEST} or newer, or main.`);
+    }
+    if (!response.ok) stop(`Couldn't download ${url}: GitHub answered ${response.status}.`);
+    const code = Buffer.from(await response.text()).toString('base64');
+    return import(`data:text/javascript;base64,${code}`);
+}
 
 /** Why the folder can't hold the new site, or nothing when it can: new, empty, or started before. */
 function folderProblem(folder) {
