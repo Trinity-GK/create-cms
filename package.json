@@ -7,8 +7,12 @@
         "create-cms": "index.mjs"
     },
     "files": [
-        "index.mjs"
+        "index.mjs",
+        "lib/prerequisites.mjs"
     ],
+    "scripts": {
+        "test": "node --test"
+    },
     "engines": {
         "node": ">=22.18"
     },

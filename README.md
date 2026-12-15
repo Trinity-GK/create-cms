@@ -6,22 +6,32 @@ Starts a new site from [Crustalis](https://github.com/Trinity-GK/crustalis), the
 npx github:Trinity-GK/create-cms my-site
 ```
 
-It works like `npm create nuxt`, built on the same prompts ([@clack/prompts](https://github.com/bombshell-dev/clack)). It asks for anything you leave out: the folder, a preset, the modules (the preset's are ticked; space ticks or unticks, Enter confirms) and the GitHub repository. Then:
+It works like `npm create nuxt`, built on the same prompts ([@clack/prompts](https://github.com/bombshell-dev/clack)). It asks for anything you leave out: the folder, whether to make a GitHub repository, a preset, and the modules (the preset's are ticked; space ticks or unticks, Enter confirms). Then:
 
-1. clones the CMS into `my-site`, keeping it as the `upstream` remote (fetch only);
-2. makes the site's own private GitHub repository and pushes to it;
-3. runs `npm install` and the CMS's `npm run setup`, which makes `.env`, installs the preset's modules and runs the migrations.
+1. checks the tools a site needs, before any work (see below);
+2. clones the CMS into `my-site`, keeping it as the `upstream` remote (fetch only);
+3. makes the site's own private GitHub repository and pushes to it;
+4. runs `npm install` and the CMS's `npm run setup`, which makes `.env`, installs the modules, builds the CMS and runs the migrations. The first build takes several minutes; cargo shows its progress.
+
+It ends with the next commands: `cd my-site`, `cargo run -- user:create-admin` for your first admin, and `npm run dev`. If a step fails, fix what it says and run the same command again: it picks up where it stopped.
 
 | Option | |
 | --- | --- |
-| `--preset <name>` | `minimal`, `blog`, `site` or `everything` |
+| `--preset <name>` | `minimal`, `blog`, `site`, `headless` or `everything` |
 | `--modules <a,b>` | Exactly these modules (and what they require), instead of choosing |
 | `--repo <owner/name>` | The site's GitHub repository |
 | `--no-github` | Don't make a GitHub repository |
-| `--ref <branch or tag>` | The CMS version to start from, such as `v1.0.0` (default: `main`) |
+| `--ref <branch or tag>` | The CMS version to start from, such as `v2.2.1` (default: `main`) |
+| `--yes` | Ask nothing: take the defaults, and stop with a list of anything missing |
 
-You need git, Node 22.18+, Rust and, for the GitHub repository, the [GitHub CLI](https://cli.github.com/) signed in. The CMS repository is private, so your git must be able to read it (`gh auth setup-git`).
+## What you need
 
-To take in CMS updates later: `git fetch upstream && git merge upstream/main`, then `npm run ci`.
+git, Node 22.18+ (or 24.11+, 26+), Rust 1.99+ from [rustup](https://rustup.rs) with the C linker it uses (Visual Studio's C++ build tools on Windows, Apple's command line tools on macOS, a C compiler on Linux), and for the GitHub repository the [GitHub CLI](https://cli.github.com), signed in.
+
+You don't have to check: create-cms does, first. For anything missing or too old it prints the command that fixes it on your system, such as `winget install --id Rustlang.Rustup -e` on Windows, rustup's installer on macOS and Linux, `rustup update`, or `sudo apt install build-essential`, and offers to run it, asking first. It never installs anything without asking. What only you can do, such as `gh auth login`, you run in another terminal, then choose **Check again**; or go on without the GitHub repository. With `--yes`, in CI or without a terminal, it lists what's missing and exits with 1.
+
+The checks are in [lib/prerequisites.mjs](lib/prerequisites.mjs), a copy of the CMS's `scripts/lib/prerequisites.mjs`: change both together. `npm test` runs the tests.
+
+To take in CMS updates later: `npm run cms:update`, then `npm run ci`.
 
 Copyright © 2026 Trinity G.K. All rights reserved.
